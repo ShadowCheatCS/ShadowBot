@@ -404,19 +404,34 @@ async def receive_receipt(message: Message, state: FSMContext):
     await message.answer("Чек отправлен администратору. Ожидай подтверждения.")
     with db() as c:
         order = c.execute(
-            "SELECT o.id,o.amount,p.title FROM orders o JOIN products p ON p.id=o.product_id WHERE o.id=?",
-            (order_id,)
+            "SELECT o.id,o.amount,o.duration_days,p.title,p.platform FROM orders o JOIN products p ON p.id=o.product_id WHERE o.id=? AND o.user_id=?",
+            (order_id, message.from_user.id)
         ).fetchone()
     if order:
         kb = InlineKeyboardMarkup(inline_keyboard=[[
             InlineKeyboardButton(text="✅ Подтвердить", callback_data=f"order:approve:{order_id}"),
             InlineKeyboardButton(text="❌ Отклонить", callback_data=f"order:reject:{order_id}")
         ]])
-        caption = f"Чек по заказу #{order_id}\nПользователь: {message.from_user.id}\n{order['title']} · {order['duration_days']} дн. — {order['amount']:.2f}"
-        if message.photo:
-            await bot.send_photo(ADMIN_ID, file_id, caption=caption, reply_markup=kb)
-        else:
-            await bot.send_document(ADMIN_ID, file_id, caption=caption, reply_markup=kb)
+        caption = (
+            f"🧾 Чек по заказу #{order_id}\n"
+            f"Пользователь: {message.from_user.id}\n"
+            f"Платформа: {(order['platform'] or '—').upper()}\n"
+            f"Товар: {order['title']}\n"
+            f"Срок: {order['duration_days']} дней\n"
+            f"Сумма: {order['amount']:.2f}"
+        )
+        try:
+            if message.photo:
+                await bot.send_photo(ADMIN_ID, file_id, caption=caption, reply_markup=kb)
+            else:
+                await bot.send_document(ADMIN_ID, file_id, caption=caption, reply_markup=kb)
+        except Exception:
+            # Keep the receipt in the order even if Telegram cannot deliver the admin notification.
+            await message.answer(
+                "Чек сохранён, но уведомление администратору не доставлено. "
+                "Проверь, что ADMIN_ID указан верно и бот может написать тебе."
+            )
+            raise
     await state.clear()
 
 
