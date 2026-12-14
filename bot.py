@@ -66,6 +66,21 @@ def init_db():
             receipt_file_id TEXT,
             created_at TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS payment_methods(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            title TEXT NOT NULL,
+            details TEXT NOT NULL,
+            active INTEGER NOT NULL DEFAULT 1,
+            created_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS product_keys(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            product_id INTEGER NOT NULL,
+            key_text TEXT NOT NULL,
+            used_order_id INTEGER,
+            created_at TEXT NOT NULL,
+            UNIQUE(product_id, key_text)
+        );
         """)
         c.execute("INSERT OR IGNORE INTO admins(user_id) VALUES(?)", (ADMIN_ID,))
 
@@ -92,7 +107,8 @@ def admin_keyboard():
     b.button(text="📦 Список товаров", callback_data="adm:list")
     b.button(text="🗑 Удалить товар", callback_data="adm:delete")
     b.button(text="👮 Администраторы", callback_data="adm:admins")
-    b.button(text="💳 Способы оплаты", callback_data="adm:payments")
+    b.button(text="💳 Реквизиты оплаты", callback_data="adm:payments")
+    b.button(text="🔑 Ключи читов", callback_data="adm:keys")
     b.button(text="📣 Рассылка", callback_data="adm:broadcast")
     b.button(text="🛠 Проверить канал", callback_data="adm:channel")
     b.adjust(1)
@@ -157,6 +173,16 @@ class Receipt(StatesGroup):
 
 class Broadcast(StatesGroup):
     message = State()
+
+
+class PaymentMethod(StatesGroup):
+    title = State()
+    details = State()
+
+
+class ProductKeys(StatesGroup):
+    product = State()
+    keys = State()
 
 
 @dp.message(CommandStart())
@@ -251,11 +277,25 @@ async def product_click(call: CallbackQuery, state: FSMContext):
             (call.from_user.id, product_id, p["price"], datetime.now(timezone.utc).isoformat())
         )
         order_id = cur.lastrowid
-    methods = os.getenv("PAYMENT_METHODS", "manual").lower()
+    with db() as c:
+        methods = c.execute("SELECT title,details FROM payment_methods WHERE active=1 ORDER BY id").fetchall()
+        available_keys = c.execute(
+            "SELECT COUNT(*) FROM product_keys WHERE product_id=? AND used_order_id IS NULL",
+            (product_id,)
+        ).fetchone()[0]
+    if available_keys < 1:
+        with db() as c:
+            c.execute("UPDATE orders SET status='no_keys' WHERE id=?", (order_id,))
+        await call.answer("Ключи этого товара закончились. Сообщи администратору.", show_alert=True)
+        return
+    payment_text = "\n\n".join(
+        f"<b>{m['title']}</b>\n{m['details']}" for m in methods
+    ) or "Реквизиты пока не добавлены. Напиши в поддержку."
     await call.message.answer(
         f"Заказ №{order_id}\nТовар: <b>{p['title']}</b>\nК оплате: <b>{p['price']:.2f}</b>\n\n"
-        "После оплаты отправь сюда скриншот или PDF-чек. Администратор проверит его и подтвердит заказ.\n"
-        f"Доступные способы, настроенные владельцем: <code>{methods}</code>"
+        f"<b>Реквизиты для оплаты:</b>\n{payment_text}\n\n"
+        "После оплаты отправь сюда скриншот или PDF-чек. Администратор проверит его и подтвердит заказ. "
+        "После подтверждения бот отправит файл и один ключ активации."
     )
     await state.set_state(Receipt.upload)
     await state.update_data(order_id=order_id)
@@ -297,16 +337,27 @@ async def order_action(call: CallbackQuery):
     order_id = int(order_id_s)
     with db() as c:
         order = c.execute(
-            "SELECT o.*,p.file_id,p.title FROM orders o JOIN products p ON p.id=o.product_id WHERE o.id=?",
+            "SELECT o.*,p.file_id,p.title,p.id AS pid FROM orders o JOIN products p ON p.id=o.product_id WHERE o.id=?",
             (order_id,)
         ).fetchone()
         if not order or order["status"] != "review":
             return await call.answer("Заказ уже обработан или не найден.", show_alert=True)
-        status = "paid" if action == "approve" else "rejected"
-        c.execute("UPDATE orders SET status=? WHERE id=?", (status, order_id))
+        if action == "approve":
+            key_row = c.execute(
+                "SELECT id,key_text FROM product_keys WHERE product_id=? AND used_order_id IS NULL ORDER BY id LIMIT 1",
+                (order["pid"],)
+            ).fetchone()
+            if not key_row:
+                return await call.answer("Ключи закончились. Добавь ключи в админке, затем повтори.", show_alert=True)
+            c.execute("UPDATE product_keys SET used_order_id=? WHERE id=? AND used_order_id IS NULL",
+                      (order_id, key_row["id"]))
+            c.execute("UPDATE orders SET status='paid' WHERE id=?", (order_id,))
+        else:
+            c.execute("UPDATE orders SET status='rejected' WHERE id=?", (order_id,))
     if action == "approve":
         await bot.send_document(order["user_id"], order["file_id"], caption=f"✅ Оплата подтверждена. {order['title']}")
-        await call.message.edit_caption((call.message.caption or "") + "\n\n✅ Подтверждено")
+        await bot.send_message(order["user_id"], f"🔑 <b>Твой ключ активации:</b>\n<code>{key_row['key_text']}</code>")
+        await call.message.edit_caption((call.message.caption or "") + "\n\n✅ Подтверждено · файл и ключ выданы")
     else:
         await bot.send_message(order["user_id"], f"Оплата по заказу #{order_id} не подтверждена. Обратись в поддержку.")
         await call.message.edit_caption((call.message.caption or "") + "\n\n❌ Отклонено")
@@ -548,13 +599,138 @@ async def channel_diagnostic(call: CallbackQuery):
 async def payment_settings(call: CallbackQuery):
     if not is_admin(call.from_user.id):
         return await call.answer("Нет доступа.", show_alert=True)
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="➕ Добавить реквизиты", callback_data="pay:add")],
+        [InlineKeyboardButton(text="📋 Список реквизитов", callback_data="pay:list")]
+    ])
+    await call.message.answer("Реквизиты показываются покупателю при оформлении заказа. Проверка оплаты остаётся ручной.", reply_markup=kb)
+    await call.answer()
+
+
+@dp.callback_query(F.data == "pay:add")
+async def payment_add_start(call: CallbackQuery, state: FSMContext):
+    if not is_admin(call.from_user.id):
+        return await call.answer("Нет доступа.", show_alert=True)
+    await state.set_state(PaymentMethod.title)
+    await call.message.answer("Напиши название способа оплаты (например, СБП, карта, криптовалюта):")
+    await call.answer()
+
+
+@dp.message(PaymentMethod.title)
+async def payment_add_title(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        await state.clear()
+        return await message.answer("Нет доступа.")
+    title = (message.text or "").strip()[:80]
+    if not title:
+        return await message.answer("Название не должно быть пустым.")
+    await state.update_data(payment_title=title)
+    await state.set_state(PaymentMethod.details)
+    await message.answer("Отправь реквизиты и инструкцию для покупателя одним сообщением.")
+
+
+@dp.message(PaymentMethod.details)
+async def payment_add_details(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        await state.clear()
+        return await message.answer("Нет доступа.")
+    details = (message.text or "").strip()[:1500]
+    if not details:
+        return await message.answer("Реквизиты не должны быть пустыми.")
+    data = await state.get_data()
+    with db() as c:
+        c.execute("INSERT INTO payment_methods(title,details,created_at) VALUES(?,?,?)",
+                  (data["payment_title"], details, datetime.now(timezone.utc).isoformat()))
+    await state.clear()
+    await message.answer("✅ Реквизиты добавлены. Они будут показаны в новых заказах.")
+
+
+@dp.callback_query(F.data == "pay:list")
+async def payment_list(call: CallbackQuery):
+    if not is_admin(call.from_user.id):
+        return await call.answer("Нет доступа.", show_alert=True)
+    with db() as c:
+        rows = c.execute("SELECT id,title,details FROM payment_methods WHERE active=1 ORDER BY id").fetchall()
+    if not rows:
+        await call.message.answer("Реквизиты пока не добавлены.")
+    for row in rows:
+        kb = InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text="🗑 Удалить", callback_data=f"pay:del:{row['id']}")
+        ]])
+        await call.message.answer(f"<b>{row['title']}</b>\n{row['details']}", reply_markup=kb)
+    await call.answer()
+
+
+@dp.callback_query(F.data.startswith("pay:del:"))
+async def payment_delete(call: CallbackQuery):
+    if not is_admin(call.from_user.id):
+        return await call.answer("Нет доступа.", show_alert=True)
+    method_id = int(call.data.rsplit(":", 1)[1])
+    with db() as c:
+        c.execute("UPDATE payment_methods SET active=0 WHERE id=?", (method_id,))
+    await call.answer("Реквизиты удалены.")
+    await call.message.edit_reply_markup(reply_markup=None)
+
+
+@dp.callback_query(F.data == "adm:keys")
+async def keys_menu(call: CallbackQuery):
+    if not is_admin(call.from_user.id):
+        return await call.answer("Нет доступа.", show_alert=True)
+    with db() as c:
+        rows = c.execute("SELECT id,title FROM products WHERE kind='paid' AND active=1 ORDER BY id DESC").fetchall()
+    b = InlineKeyboardBuilder()
+    for row in rows:
+        b.button(text=f"🔑 {row['title'][:35]}", callback_data=f"keys:product:{row['id']}")
+    b.adjust(1)
+    await call.message.answer("Выбери платный товар, для которого нужно пополнить запас ключей:", reply_markup=b.as_markup() if rows else None)
+    if not rows:
+        await call.message.answer("Сначала добавь платный товар.")
+    await call.answer()
+
+
+@dp.callback_query(F.data.startswith("keys:product:"))
+async def keys_product(call: CallbackQuery, state: FSMContext):
+    if not is_admin(call.from_user.id):
+        return await call.answer("Нет доступа.", show_alert=True)
+    product_id = int(call.data.rsplit(":", 1)[1])
+    with db() as c:
+        p = c.execute("SELECT title FROM products WHERE id=? AND kind='paid' AND active=1", (product_id,)).fetchone()
+        count = c.execute("SELECT COUNT(*) FROM product_keys WHERE product_id=? AND used_order_id IS NULL", (product_id,)).fetchone()[0]
+    if not p:
+        return await call.answer("Товар не найден.", show_alert=True)
+    await state.update_data(keys_product_id=product_id)
+    await state.set_state(ProductKeys.keys)
     await call.message.answer(
-        "Платёжные провайдеры: ручная проверка чека уже предусмотрена.\n"
-        "Для автоматического подключения Platega, RollyPay и YooMoney нужны API-ключи/магазинные ID и актуальные данные API. "
-        "Не отправляй секреты в чат — добавляй их в переменные окружения хостинга.\n\n"
-        "Сейчас бот не подтверждает онлайн-платежи автоматически."
+        f"Товар: <b>{p['title']}</b>\nСвободных ключей сейчас: <b>{count}</b>\n\n"
+        "Отправь ключи одним сообщением — каждый ключ с новой строки. Дубликаты будут пропущены."
     )
     await call.answer()
+
+
+@dp.message(ProductKeys.keys)
+async def keys_add(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        await state.clear()
+        return await message.answer("Нет доступа.")
+    data = await state.get_data()
+    values = list(dict.fromkeys(x.strip() for x in (message.text or "").splitlines() if x.strip()))
+    if not values:
+        return await message.answer("Не вижу ключей. Пришли по одному на строку.")
+    added = 0
+    with db() as c:
+        for value in values:
+            try:
+                c.execute("INSERT INTO product_keys(product_id,key_text,created_at) VALUES(?,?,?)",
+                          (data["keys_product_id"], value[:500], datetime.now(timezone.utc).isoformat()))
+                added += 1
+            except sqlite3.IntegrityError:
+                pass
+        remaining = c.execute(
+            "SELECT COUNT(*) FROM product_keys WHERE product_id=? AND used_order_id IS NULL",
+            (data["keys_product_id"],)
+        ).fetchone()[0]
+    await state.clear()
+    await message.answer(f"✅ Добавлено ключей: {added}. Свободно сейчас: {remaining}.")
 
 
 async def main():
