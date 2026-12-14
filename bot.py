@@ -2,6 +2,7 @@ import asyncio
 import logging
 import os
 import sqlite3
+from html import escape as html_escape
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 
@@ -356,7 +357,7 @@ async def order_action(call: CallbackQuery):
             c.execute("UPDATE orders SET status='rejected' WHERE id=?", (order_id,))
     if action == "approve":
         await bot.send_document(order["user_id"], order["file_id"], caption=f"✅ Оплата подтверждена. {order['title']}")
-        await bot.send_message(order["user_id"], f"🔑 <b>Твой ключ активации:</b>\n<code>{key_row['key_text']}</code>")
+        await bot.send_message(order["user_id"], f"🔑 <b>Твой ключ активации:</b>\n<code>{html_escape(key_row['key_text'])}</code>")
         await call.message.edit_caption((call.message.caption or "") + "\n\n✅ Подтверждено · файл и ключ выданы")
     else:
         await bot.send_message(order["user_id"], f"Оплата по заказу #{order_id} не подтверждена. Обратись в поддержку.")
