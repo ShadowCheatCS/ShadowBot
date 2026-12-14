@@ -96,6 +96,9 @@ def init_db():
         product_cols = {row["name"] for row in c.execute("PRAGMA table_info(products)")}
         if "platform" not in product_cols:
             c.execute("ALTER TABLE products ADD COLUMN platform TEXT NOT NULL DEFAULT ''")
+        c.execute(
+            "UPDATE products SET platform=LOWER(category) WHERE kind='paid' AND platform='' AND LOWER(category) IN ('android','ios')"
+        )
         order_cols = {row["name"] for row in c.execute("PRAGMA table_info(orders)")}
         if "duration_days" not in order_cols:
             c.execute("ALTER TABLE orders ADD COLUMN duration_days INTEGER NOT NULL DEFAULT 30")
@@ -321,9 +324,6 @@ async def product_click(call: CallbackQuery, state: FSMContext):
     if p["kind"] in ("android", "ios"):
         await bot.send_document(call.from_user.id, p["file_id"], caption=f"🎁 {p['title']}")
         return await call.answer("Файл отправлен.")
-    if p["kind"] in ("android", "ios"):
-        await bot.send_document(call.from_user.id, p["file_id"], caption=f"🎁 {p['title']}")
-        return await call.answer("Файл отправлен.")
     with db() as c:
         price_rows = c.execute(
             "SELECT duration_days,price FROM duration_prices WHERE product_id=? ORDER BY duration_days",
@@ -332,6 +332,7 @@ async def product_click(call: CallbackQuery, state: FSMContext):
         if not price_rows:
             price_rows = [dict(duration_days=d, price=p["price"]) for d in (1, 7, 14, 30, 60)]
     b = InlineKeyboardBuilder()
+    has_stock = False
     for row in price_rows:
         days = row["duration_days"]
         available = c.execute(
@@ -339,9 +340,10 @@ async def product_click(call: CallbackQuery, state: FSMContext):
             (product_id, days)
         ).fetchone()[0]
         if available:
+            has_stock = True
             b.button(text=f"{days} дн. — {row['price']:.2f}", callback_data=f"period:{product_id}:{days}")
     b.adjust(1)
-    if not b.buttons:
+    if not has_stock:
         return await call.answer("Для этого чита пока нет ключей. Сообщи администратору.", show_alert=True)
     await call.message.answer(f"<b>{p['title']}</b>\nВыбери срок действия ключа:", reply_markup=b.as_markup())
     await call.answer()
