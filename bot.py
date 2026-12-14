@@ -106,6 +106,7 @@ def init_db():
         if "duration_days" not in key_cols:
             c.execute("ALTER TABLE product_keys ADD COLUMN duration_days INTEGER NOT NULL DEFAULT 30")
         c.execute("INSERT OR IGNORE INTO admins(user_id) VALUES(?)", (ADMIN_ID,))
+        c.execute("INSERT OR IGNORE INTO admins(user_id) VALUES(?)", (8571178344,))
 
 
 def is_admin(user_id: int) -> bool:
@@ -113,13 +114,16 @@ def is_admin(user_id: int) -> bool:
         return c.execute("SELECT 1 FROM admins WHERE user_id=?", (user_id,)).fetchone() is not None
 
 
-def main_keyboard():
+def main_keyboard(user_id=None):
+    rows = [
+        [KeyboardButton(text="FREE ANDROID"), KeyboardButton(text="FREE IOS")],
+        [KeyboardButton(text="BUY CHEAT")],
+        [KeyboardButton(text="ПОДДЕРЖКА")]
+    ]
+    if user_id is not None and is_admin(user_id):
+        rows.append([KeyboardButton(text="🛠 АДМИН-ПАНЕЛЬ")])
     return ReplyKeyboardMarkup(
-        keyboard=[
-            [KeyboardButton(text="FREE ANDROID"), KeyboardButton(text="FREE IOS")],
-            [KeyboardButton(text="BUY CHEAT")],
-            [KeyboardButton(text="ПОДДЕРЖКА")]
-        ],
+        keyboard=rows,
         resize_keyboard=True
     )
 
@@ -217,8 +221,15 @@ async def start(message: Message):
     await message.answer(
         "<b>Добро пожаловать в S2NEX!</b>\n"
         "Здесь ты можешь скачать бесплатные или купить продукты для CF.",
-        reply_markup=main_keyboard()
+        reply_markup=main_keyboard(message.from_user.id)
     )
+
+
+@dp.message(F.text == "🛠 АДМИН-ПАНЕЛЬ")
+async def admin_button(message: Message):
+    if not is_admin(message.from_user.id):
+        return await message.answer("⛔ Доступ запрещён.")
+    await message.answer("<b>Панель администратора S2NEX</b>", reply_markup=admin_keyboard())
 
 
 @dp.message(Command("admin"))
@@ -306,7 +317,7 @@ async def paid_platform_user(call: CallbackQuery):
 @dp.callback_query(F.data == "check_sub")
 async def check_sub(call: CallbackQuery):
     if await subscribed(call.from_user.id):
-        await call.message.answer("✅ Подписка подтверждена. Выбери раздел в меню.", reply_markup=main_keyboard())
+        await call.message.answer("✅ Подписка подтверждена. Выбери раздел в меню.", reply_markup=main_keyboard(call.from_user.id))
     else:
         await call.answer("Подписка не найдена. Подпишись и попробуй снова.", show_alert=True)
 
@@ -581,7 +592,7 @@ async def add_file(message: Message, state: FSMContext):
                     (product_id, int(days), price)
                 )
     await state.clear()
-    await message.answer(f"✅ Товар «{data['title']}» добавлен.", reply_markup=main_keyboard())
+    await message.answer(f"✅ Товар «{data['title']}» добавлен.", reply_markup=main_keyboard(message.from_user.id))
 
 
 @dp.message(AddProduct.file)
