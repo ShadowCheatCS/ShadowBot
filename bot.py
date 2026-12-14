@@ -44,6 +44,7 @@ def init_db():
     with db() as c:
         c.executescript("""
         CREATE TABLE IF NOT EXISTS admins(user_id INTEGER PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS users(user_id INTEGER PRIMARY KEY, first_name TEXT, username TEXT, created_at TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS products(
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             kind TEXT NOT NULL,
@@ -92,6 +93,8 @@ def admin_keyboard():
     b.button(text="🗑 Удалить товар", callback_data="adm:delete")
     b.button(text="👮 Администраторы", callback_data="adm:admins")
     b.button(text="💳 Способы оплаты", callback_data="adm:payments")
+    b.button(text="📣 Рассылка", callback_data="adm:broadcast")
+    b.button(text="🛠 Проверить канал", callback_data="adm:channel")
     b.adjust(1)
     return b.as_markup()
 
@@ -105,6 +108,17 @@ async def subscribed(user_id: int) -> bool:
     except Exception:
         logging.exception("Subscription check failed")
         return False
+
+
+def remember_user(user):
+    if not user:
+        return
+    with db() as c:
+        c.execute(
+            "INSERT INTO users(user_id,first_name,username,created_at) VALUES(?,?,?,?) "
+            "ON CONFLICT(user_id) DO UPDATE SET first_name=excluded.first_name, username=excluded.username",
+            (user.id, user.first_name or "", user.username or "", datetime.now(timezone.utc).isoformat())
+        )
 
 
 async def subscription_gate(target: Message | CallbackQuery) -> bool:
@@ -141,8 +155,13 @@ class Receipt(StatesGroup):
     upload = State()
 
 
+class Broadcast(StatesGroup):
+    message = State()
+
+
 @dp.message(CommandStart())
 async def start(message: Message):
+    remember_user(message.from_user)
     await message.answer(
         "<b>Добро пожаловать в S2NEX!</b>\n"
         "Здесь ты можешь скачать бесплатные или купить продукты для CF.",
@@ -159,13 +178,15 @@ async def admin(message: Message):
 
 @dp.message(F.text == "ПОДДЕРЖКА")
 async def support(message: Message):
+    remember_user(message.from_user)
     if not SUPPORT_USERNAME:
         return await message.answer("Поддержка пока не настроена.")
     await message.answer(f"Поддержка: @{SUPPORT_USERNAME}")
 
 
 async def show_products(message: Message, kind: str):
-    if not await subscription_gate(message):
+    remember_user(message.from_user)
+    if kind != "paid" and not await subscription_gate(message):
         return
     with db() as c:
         rows = c.execute(
@@ -213,13 +234,14 @@ async def check_sub(call: CallbackQuery):
 
 @dp.callback_query(F.data.startswith("product:"))
 async def product_click(call: CallbackQuery, state: FSMContext):
-    if not await subscription_gate(call):
-        return
+    remember_user(call.from_user)
     product_id = int(call.data.split(":")[1])
     with db() as c:
         p = c.execute("SELECT * FROM products WHERE id=? AND active=1", (product_id,)).fetchone()
     if not p:
         return await call.answer("Товар не найден.", show_alert=True)
+    if p["kind"] in ("android", "ios") and not await subscription_gate(call):
+        return
     if p["kind"] in ("android", "ios"):
         await bot.send_document(call.from_user.id, p["file_id"], caption=f"🎁 {p['title']}")
         return await call.answer("Файл отправлен.")
@@ -456,6 +478,69 @@ async def show_admins(call: CallbackQuery):
     with db() as c:
         rows = c.execute("SELECT user_id FROM admins ORDER BY user_id").fetchall()
     await call.message.answer("Администраторы:\n" + "\n".join(str(r["user_id"]) for r in rows))
+    await call.answer()
+
+
+@dp.callback_query(F.data == "adm:broadcast")
+async def broadcast_start(call: CallbackQuery, state: FSMContext):
+    if not is_admin(call.from_user.id):
+        return await call.answer("Нет доступа.", show_alert=True)
+    await state.set_state(Broadcast.message)
+    await call.message.answer("Отправь текст рассылки одним сообщением. Для отмены введи /cancel.")
+    await call.answer()
+
+
+@dp.message(Command("cancel"), Broadcast.message)
+async def broadcast_cancel(message: Message, state: FSMContext):
+    await state.clear()
+    await message.answer("Рассылка отменена.")
+
+
+@dp.message(Broadcast.message)
+async def broadcast_send(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        await state.clear()
+        return await message.answer("Нет доступа.")
+    if not message.text:
+        return await message.answer("Поддерживается текстовая рассылка. Отправь обычный текст.")
+    with db() as c:
+        ids = [r["user_id"] for r in c.execute("SELECT user_id FROM users").fetchall()]
+    sent = failed = 0
+    for uid in ids:
+        try:
+            await bot.send_message(uid, message.text)
+            sent += 1
+        except Exception:
+            failed += 1
+    await state.clear()
+    await message.answer(f"Рассылка завершена. Отправлено: {sent}. Не доставлено: {failed}. Всего в базе: {len(ids)}.")
+
+
+@dp.callback_query(F.data == "adm:channel")
+async def channel_diagnostic(call: CallbackQuery):
+    if not is_admin(call.from_user.id):
+        return await call.answer("Нет доступа.", show_alert=True)
+    if not CHANNEL_ID:
+        await call.message.answer("CHANNEL_ID не задан в переменных окружения. Укажи числовой ID канала вида -100…")
+        return await call.answer()
+    try:
+        chat = await bot.get_chat(CHANNEL_ID)
+        me = await bot.get_me()
+        bot_member = await bot.get_chat_member(chat.id, me.id)
+        await call.message.answer(
+            f"Канал найден: <b>{chat.title or chat.username or chat.id}</b>\n"
+            f"Фактический ID: <code>{chat.id}</code>\n"
+            f"Статус бота: <b>{bot_member.status}</b>\n\n"
+            "Укажи этот ID в CHANNEL_ID на хостинге и перезапусти бота. Бот должен быть администратором канала."
+        )
+    except Exception as e:
+        logging.exception("Channel diagnostic failed")
+        await call.message.answer(
+            f"Не удалось открыть канал по CHANNEL_ID=<code>{CHANNEL_ID}</code>.\n"
+            "Проверь настоящий ID канала (обычно начинается с -100), права бота и настройки хостинга. "
+            "После изменения перезапусти бота.\n"
+            f"Ошибка Telegram: <code>{str(e)[:400]}</code>"
+        )
     await call.answer()
 
 
