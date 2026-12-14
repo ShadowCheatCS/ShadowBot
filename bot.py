@@ -22,7 +22,7 @@ BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 ADMIN_ID = int(os.getenv("ADMIN_ID", "6780071717"))
 CHANNEL_ID = os.getenv("CHANNEL_ID", "-1004396970348").strip()
 CHANNEL_URL = os.getenv("CHANNEL_URL", "https://t.me/+VM1z0xqxTQEyNmFi").strip()
-SUPPORT_USERNAME = os.getenv("SUPPORT_USERNAME", "").strip().lstrip("@")
+SUPPORT_USERNAME = os.getenv("SUPPORT_USERNAME", "s2nexvoid").strip().lstrip("@")
 DB_PATH = os.getenv("DB_PATH", "s2nex.sqlite3")
 
 if not BOT_TOKEN:
