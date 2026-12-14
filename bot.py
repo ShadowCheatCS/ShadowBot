@@ -1,0 +1,481 @@
+import asyncio
+import logging
+import os
+import sqlite3
+from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
+
+from aiogram import Bot, Dispatcher, F
+from aiogram.enums import ParseMode
+from aiogram.client.default import DefaultBotProperties
+from aiogram.filters import Command, CommandStart
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.types import (
+    Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton,
+    ReplyKeyboardMarkup, KeyboardButton, ReplyKeyboardRemove
+)
+from aiogram.utils.keyboard import InlineKeyboardBuilder
+
+BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+ADMIN_ID = int(os.getenv("ADMIN_ID", "6780071717"))
+CHANNEL_ID = os.getenv("CHANNEL_ID", "").strip()
+CHANNEL_URL = os.getenv("CHANNEL_URL", "https://t.me/+VM1z0xqxTQEyNmFi").strip()
+SUPPORT_USERNAME = os.getenv("SUPPORT_USERNAME", "").strip().lstrip("@")
+DB_PATH = os.getenv("DB_PATH", "s2nex.sqlite3")
+
+if not BOT_TOKEN:
+    raise RuntimeError("Set BOT_TOKEN in the hosting environment.")
+if not CHANNEL_ID:
+    logging.warning("CHANNEL_ID is not set: subscription checks will be unavailable.")
+
+logging.basicConfig(level=logging.INFO)
+bot = Bot(BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+dp = Dispatcher()
+
+
+def db():
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def init_db():
+    with db() as c:
+        c.executescript("""
+        CREATE TABLE IF NOT EXISTS admins(user_id INTEGER PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS products(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            kind TEXT NOT NULL,
+            category TEXT NOT NULL DEFAULT 'Без категории',
+            title TEXT NOT NULL,
+            description TEXT NOT NULL DEFAULT '',
+            price REAL NOT NULL DEFAULT 0,
+            file_id TEXT NOT NULL,
+            file_name TEXT,
+            active INTEGER NOT NULL DEFAULT 1,
+            created_at TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS orders(
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            product_id INTEGER NOT NULL,
+            amount REAL NOT NULL,
+            status TEXT NOT NULL DEFAULT 'pending',
+            receipt_file_id TEXT,
+            created_at TEXT NOT NULL
+        );
+        """)
+        c.execute("INSERT OR IGNORE INTO admins(user_id) VALUES(?)", (ADMIN_ID,))
+
+
+def is_admin(user_id: int) -> bool:
+    with db() as c:
+        return c.execute("SELECT 1 FROM admins WHERE user_id=?", (user_id,)).fetchone() is not None
+
+
+def main_keyboard():
+    return ReplyKeyboardMarkup(
+        keyboard=[
+            [KeyboardButton(text="FREE ANDROID"), KeyboardButton(text="FREE IOS")],
+            [KeyboardButton(text="BUY CHEAT")],
+            [KeyboardButton(text="ПОДДЕРЖКА")]
+        ],
+        resize_keyboard=True
+    )
+
+
+def admin_keyboard():
+    b = InlineKeyboardBuilder()
+    b.button(text="➕ Добавить товар", callback_data="adm:add")
+    b.button(text="📦 Список товаров", callback_data="adm:list")
+    b.button(text="🗑 Удалить товар", callback_data="adm:delete")
+    b.button(text="👮 Администраторы", callback_data="adm:admins")
+    b.button(text="💳 Способы оплаты", callback_data="adm:payments")
+    b.adjust(1)
+    return b.as_markup()
+
+
+async def subscribed(user_id: int) -> bool:
+    if not CHANNEL_ID:
+        return False
+    try:
+        member = await bot.get_chat_member(CHANNEL_ID, user_id)
+        return member.status in {"member", "administrator", "creator"}
+    except Exception:
+        logging.exception("Subscription check failed")
+        return False
+
+
+async def subscription_gate(target: Message | CallbackQuery) -> bool:
+    user_id = target.from_user.id
+    if await subscribed(user_id):
+        return True
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="📢 Подписаться на канал", url=CHANNEL_URL)],
+        [InlineKeyboardButton(text="🔄 Проверить подписку", callback_data="check_sub")]
+    ])
+    text = "Чтобы получить доступ к товарам S2NEX, подпишись на наш канал и нажми «Проверить подписку»."
+    if isinstance(target, Message):
+        await target.answer(text, reply_markup=kb)
+    else:
+        await target.message.answer(text, reply_markup=kb)
+        await target.answer()
+    return False
+
+
+class AddProduct(StatesGroup):
+    kind = State()
+    category = State()
+    title = State()
+    description = State()
+    price = State()
+    file = State()
+
+
+class AddAdmin(StatesGroup):
+    user_id = State()
+
+
+class Receipt(StatesGroup):
+    upload = State()
+
+
+@dp.message(CommandStart())
+async def start(message: Message):
+    await message.answer(
+        "<b>Добро пожаловать в S2NEX!</b>\n"
+        "Здесь ты можешь скачать бесплатные или купить продукты для CF.",
+        reply_markup=main_keyboard()
+    )
+
+
+@dp.message(Command("admin"))
+async def admin(message: Message):
+    if not is_admin(message.from_user.id):
+        return await message.answer("⛔ Доступ запрещён.")
+    await message.answer("<b>Панель администратора S2NEX</b>", reply_markup=admin_keyboard())
+
+
+@dp.message(F.text == "ПОДДЕРЖКА")
+async def support(message: Message):
+    if not SUPPORT_USERNAME:
+        return await message.answer("Поддержка пока не настроена.")
+    await message.answer(f"Поддержка: @{SUPPORT_USERNAME}")
+
+
+async def show_products(message: Message, kind: str):
+    if not await subscription_gate(message):
+        return
+    with db() as c:
+        rows = c.execute(
+            "SELECT id,title,description,price FROM products WHERE kind=? AND active=1 ORDER BY id DESC",
+            (kind,)
+        ).fetchall()
+    if not rows:
+        return await message.answer("Пока товаров нет. Загляни позже.")
+    for p in rows:
+        kb = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(
+                text=("📥 Получить" if kind != "paid" else f"🛒 Купить — {p['price']:.2f}"),
+                callback_data=f"product:{p['id']}"
+            )]
+        ])
+        desc = (p["description"] or "").strip()
+        await message.answer(
+            f"<b>{p['title']}</b>\n{desc}" + (f"\nЦена: <b>{p['price']:.2f}</b>" if kind == "paid" else ""),
+            reply_markup=kb
+        )
+
+
+@dp.message(F.text == "FREE ANDROID")
+async def free_android(message: Message):
+    await show_products(message, "android")
+
+
+@dp.message(F.text == "FREE IOS")
+async def free_ios(message: Message):
+    await show_products(message, "ios")
+
+
+@dp.message(F.text == "BUY CHEAT")
+async def paid(message: Message):
+    await show_products(message, "paid")
+
+
+@dp.callback_query(F.data == "check_sub")
+async def check_sub(call: CallbackQuery):
+    if await subscribed(call.from_user.id):
+        await call.message.answer("✅ Подписка подтверждена. Выбери раздел в меню.", reply_markup=main_keyboard())
+    else:
+        await call.answer("Подписка не найдена. Подпишись и попробуй снова.", show_alert=True)
+
+
+@dp.callback_query(F.data.startswith("product:"))
+async def product_click(call: CallbackQuery, state: FSMContext):
+    if not await subscription_gate(call):
+        return
+    product_id = int(call.data.split(":")[1])
+    with db() as c:
+        p = c.execute("SELECT * FROM products WHERE id=? AND active=1", (product_id,)).fetchone()
+    if not p:
+        return await call.answer("Товар не найден.", show_alert=True)
+    if p["kind"] in ("android", "ios"):
+        await bot.send_document(call.from_user.id, p["file_id"], caption=f"🎁 {p['title']}")
+        return await call.answer("Файл отправлен.")
+    with db() as c:
+        cur = c.execute(
+            "INSERT INTO orders(user_id,product_id,amount,status,created_at) VALUES(?,?,?,'awaiting_receipt',?)",
+            (call.from_user.id, product_id, p["price"], datetime.now(timezone.utc).isoformat())
+        )
+        order_id = cur.lastrowid
+    methods = os.getenv("PAYMENT_METHODS", "manual").lower()
+    await call.message.answer(
+        f"Заказ №{order_id}\nТовар: <b>{p['title']}</b>\nК оплате: <b>{p['price']:.2f}</b>\n\n"
+        "После оплаты отправь сюда скриншот или PDF-чек. Администратор проверит его и подтвердит заказ.\n"
+        f"Доступные способы, настроенные владельцем: <code>{methods}</code>"
+    )
+    await state.set_state(Receipt.upload)
+    await state.update_data(order_id=order_id)
+    await call.answer()
+
+
+@dp.message(Receipt.upload, F.photo | F.document)
+async def receive_receipt(message: Message, state: FSMContext):
+    data = await state.get_data()
+    order_id = data.get("order_id")
+    file_id = message.photo[-1].file_id if message.photo else message.document.file_id
+    with db() as c:
+        c.execute("UPDATE orders SET receipt_file_id=?,status='review' WHERE id=? AND user_id=?",
+                  (file_id, order_id, message.from_user.id))
+    await message.answer("Чек отправлен администратору. Ожидай подтверждения.")
+    with db() as c:
+        order = c.execute(
+            "SELECT o.id,o.amount,p.title FROM orders o JOIN products p ON p.id=o.product_id WHERE o.id=?",
+            (order_id,)
+        ).fetchone()
+    if order:
+        kb = InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text="✅ Подтвердить", callback_data=f"order:approve:{order_id}"),
+            InlineKeyboardButton(text="❌ Отклонить", callback_data=f"order:reject:{order_id}")
+        ]])
+        caption = f"Чек по заказу #{order_id}\nПользователь: {message.from_user.id}\n{order['title']} — {order['amount']:.2f}"
+        if message.photo:
+            await bot.send_photo(ADMIN_ID, file_id, caption=caption, reply_markup=kb)
+        else:
+            await bot.send_document(ADMIN_ID, file_id, caption=caption, reply_markup=kb)
+    await state.clear()
+
+
+@dp.callback_query(F.data.startswith("order:"))
+async def order_action(call: CallbackQuery):
+    if not is_admin(call.from_user.id):
+        return await call.answer("Нет доступа.", show_alert=True)
+    _, action, order_id_s = call.data.split(":")
+    order_id = int(order_id_s)
+    with db() as c:
+        order = c.execute(
+            "SELECT o.*,p.file_id,p.title FROM orders o JOIN products p ON p.id=o.product_id WHERE o.id=?",
+            (order_id,)
+        ).fetchone()
+        if not order or order["status"] != "review":
+            return await call.answer("Заказ уже обработан или не найден.", show_alert=True)
+        status = "paid" if action == "approve" else "rejected"
+        c.execute("UPDATE orders SET status=? WHERE id=?", (status, order_id))
+    if action == "approve":
+        await bot.send_document(order["user_id"], order["file_id"], caption=f"✅ Оплата подтверждена. {order['title']}")
+        await call.message.edit_caption((call.message.caption or "") + "\n\n✅ Подтверждено")
+    else:
+        await bot.send_message(order["user_id"], f"Оплата по заказу #{order_id} не подтверждена. Обратись в поддержку.")
+        await call.message.edit_caption((call.message.caption or "") + "\n\n❌ Отклонено")
+    await call.answer("Готово.")
+
+
+@dp.callback_query(F.data == "adm:add")
+async def add_start(call: CallbackQuery, state: FSMContext):
+    if not is_admin(call.from_user.id):
+        return await call.answer("Нет доступа.", show_alert=True)
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="FREE ANDROID", callback_data="kind:android")],
+        [InlineKeyboardButton(text="FREE IOS", callback_data="kind:ios")],
+        [InlineKeyboardButton(text="Платный товар", callback_data="kind:paid")]
+    ])
+    await call.message.answer("Выбери тип товара:", reply_markup=kb)
+    await state.set_state(AddProduct.kind)
+    await call.answer()
+
+
+@dp.callback_query(AddProduct.kind, F.data.startswith("kind:"))
+async def add_kind(call: CallbackQuery, state: FSMContext):
+    kind = call.data.split(":")[1]
+    await state.update_data(kind=kind)
+    await call.message.answer("Укажи категорию товара (например: Android / iOS / Premium):")
+    await state.set_state(AddProduct.category)
+    await call.answer()
+
+
+@dp.message(AddProduct.category)
+async def add_category(message: Message, state: FSMContext):
+    await state.update_data(category=message.text.strip()[:80])
+    await message.answer("Название товара:")
+    await state.set_state(AddProduct.title)
+
+
+@dp.message(AddProduct.title)
+async def add_title(message: Message, state: FSMContext):
+    await state.update_data(title=message.text.strip()[:120])
+    await message.answer("Описание товара (или отправь - если без описания):")
+    await state.set_state(AddProduct.description)
+
+
+@dp.message(AddProduct.description)
+async def add_description(message: Message, state: FSMContext):
+    await state.update_data(description="" if message.text.strip() == "-" else message.text.strip()[:1000])
+    data = await state.get_data()
+    if data["kind"] == "paid":
+        await message.answer("Укажи цену числом, например 199 или 4.99:")
+        await state.set_state(AddProduct.price)
+    else:
+        await state.update_data(price=0)
+        await message.answer("Теперь отправь файл товара как документ (APK, ZIP и т.д.):")
+        await state.set_state(AddProduct.file)
+
+
+@dp.message(AddProduct.price)
+async def add_price(message: Message, state: FSMContext):
+    try:
+        price = Decimal(message.text.replace(",", "."))
+        if price <= 0 or price > Decimal("1000000"):
+            raise InvalidOperation
+    except (InvalidOperation, AttributeError):
+        return await message.answer("Некорректная цена. Введи положительное число.")
+    await state.update_data(price=float(price))
+    await message.answer("Теперь отправь файл товара как документ (APK, ZIP и т.д.):")
+    await state.set_state(AddProduct.file)
+
+
+@dp.message(AddProduct.file, F.document)
+async def add_file(message: Message, state: FSMContext):
+    data = await state.get_data()
+    doc = message.document
+    with db() as c:
+        c.execute(
+            "INSERT INTO products(kind,category,title,description,price,file_id,file_name,created_at) VALUES(?,?,?,?,?,?,?,?)",
+            (data["kind"], data["category"], data["title"], data["description"], data["price"],
+             doc.file_id, doc.file_name, datetime.now(timezone.utc).isoformat())
+        )
+    await state.clear()
+    await message.answer(f"✅ Товар «{data['title']}» добавлен.", reply_markup=main_keyboard())
+
+
+@dp.message(AddProduct.file)
+async def wrong_file(message: Message):
+    await message.answer("Нужно отправить файл именно как документ, не как фото.")
+
+
+@dp.callback_query(F.data == "adm:list")
+async def list_products(call: CallbackQuery):
+    if not is_admin(call.from_user.id):
+        return await call.answer("Нет доступа.", show_alert=True)
+    with db() as c:
+        rows = c.execute("SELECT id,kind,title,price,active FROM products ORDER BY id DESC").fetchall()
+    if not rows:
+        await call.message.answer("Товаров пока нет.")
+    else:
+        lines = [f"#{r['id']} [{r['kind']}] {r['title']} — {r['price']:.2f} — {'активен' if r['active'] else 'скрыт'}" for r in rows]
+        await call.message.answer("\n".join(lines))
+    await call.answer()
+
+
+@dp.callback_query(F.data == "adm:delete")
+async def delete_menu(call: CallbackQuery):
+    if not is_admin(call.from_user.id):
+        return await call.answer("Нет доступа.", show_alert=True)
+    with db() as c:
+        rows = c.execute("SELECT id,title FROM products WHERE active=1 ORDER BY id DESC").fetchall()
+    b = InlineKeyboardBuilder()
+    for r in rows:
+        b.button(text=f"Удалить: {r['title'][:35]}", callback_data=f"del:{r['id']}")
+    b.adjust(1)
+    await call.message.answer("Выбери товар:", reply_markup=b.as_markup() if rows else None)
+    if not rows:
+        await call.message.answer("Активных товаров нет.")
+    await call.answer()
+
+
+@dp.callback_query(F.data.startswith("del:"))
+async def delete_product(call: CallbackQuery):
+    if not is_admin(call.from_user.id):
+        return await call.answer("Нет доступа.", show_alert=True)
+    product_id = int(call.data.split(":")[1])
+    with db() as c:
+        c.execute("UPDATE products SET active=0 WHERE id=?", (product_id,))
+    await call.answer("Товар удалён из каталога.")
+    await call.message.answer("✅ Товар удалён (заказы и история сохранены).")
+
+
+@dp.callback_query(F.data == "adm:admins")
+async def admins_menu(call: CallbackQuery):
+    if not is_admin(call.from_user.id):
+        return await call.answer("Нет доступа.", show_alert=True)
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="➕ Выдать права", callback_data="adm:grant")],
+        [InlineKeyboardButton(text="📋 Список администраторов", callback_data="adm:show")]
+    ])
+    await call.message.answer("Управление администраторами:", reply_markup=kb)
+    await call.answer()
+
+
+@dp.callback_query(F.data == "adm:grant")
+async def grant_start(call: CallbackQuery, state: FSMContext):
+    if not is_admin(call.from_user.id):
+        return await call.answer("Нет доступа.", show_alert=True)
+    await call.message.answer("Отправь Telegram ID пользователя:")
+    await state.set_state(AddAdmin.user_id)
+    await call.answer()
+
+
+@dp.message(AddAdmin.user_id)
+async def grant_admin(message: Message, state: FSMContext):
+    if not is_admin(message.from_user.id):
+        return await message.answer("Нет доступа.")
+    try:
+        uid = int(message.text.strip())
+    except ValueError:
+        return await message.answer("Нужен числовой Telegram ID.")
+    with db() as c:
+        c.execute("INSERT OR IGNORE INTO admins(user_id) VALUES(?)", (uid,))
+    await state.clear()
+    await message.answer(f"✅ Пользователь {uid} теперь администратор.")
+
+
+@dp.callback_query(F.data == "adm:show")
+async def show_admins(call: CallbackQuery):
+    if not is_admin(call.from_user.id):
+        return await call.answer("Нет доступа.", show_alert=True)
+    with db() as c:
+        rows = c.execute("SELECT user_id FROM admins ORDER BY user_id").fetchall()
+    await call.message.answer("Администраторы:\n" + "\n".join(str(r["user_id"]) for r in rows))
+    await call.answer()
+
+
+@dp.callback_query(F.data == "adm:payments")
+async def payment_settings(call: CallbackQuery):
+    if not is_admin(call.from_user.id):
+        return await call.answer("Нет доступа.", show_alert=True)
+    await call.message.answer(
+        "Платёжные провайдеры: ручная проверка чека уже предусмотрена.\n"
+        "Для автоматического подключения Platega, RollyPay и YooMoney нужны API-ключи/магазинные ID и актуальные данные API. "
+        "Не отправляй секреты в чат — добавляй их в переменные окружения хостинга.\n\n"
+        "Сейчас бот не подтверждает онлайн-платежи автоматически."
+    )
+    await call.answer()
+
+
+async def main():
+    init_db()
+    await dp.start_polling(bot)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
