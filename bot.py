@@ -55,6 +55,7 @@ def init_db():
             price REAL NOT NULL DEFAULT 0,
             file_id TEXT NOT NULL,
             file_name TEXT,
+            platform TEXT NOT NULL DEFAULT '',
             active INTEGER NOT NULL DEFAULT 1,
             created_at TEXT NOT NULL
         );
@@ -65,6 +66,7 @@ def init_db():
             amount REAL NOT NULL,
             status TEXT NOT NULL DEFAULT 'pending',
             receipt_file_id TEXT,
+            duration_days INTEGER NOT NULL DEFAULT 30,
             created_at TEXT NOT NULL
         );
         CREATE TABLE IF NOT EXISTS payment_methods(
@@ -77,12 +79,29 @@ def init_db():
         CREATE TABLE IF NOT EXISTS product_keys(
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             product_id INTEGER NOT NULL,
+            duration_days INTEGER NOT NULL DEFAULT 30,
             key_text TEXT NOT NULL,
             used_order_id INTEGER,
             created_at TEXT NOT NULL,
-            UNIQUE(product_id, key_text)
+            UNIQUE(product_id, duration_days, key_text)
+        );
+        CREATE TABLE IF NOT EXISTS duration_prices(
+            product_id INTEGER NOT NULL,
+            duration_days INTEGER NOT NULL,
+            price REAL NOT NULL,
+            PRIMARY KEY(product_id, duration_days)
         );
         """)
+        # Migrate databases created by earlier bot versions.
+        product_cols = {row["name"] for row in c.execute("PRAGMA table_info(products)")}
+        if "platform" not in product_cols:
+            c.execute("ALTER TABLE products ADD COLUMN platform TEXT NOT NULL DEFAULT ''")
+        order_cols = {row["name"] for row in c.execute("PRAGMA table_info(orders)")}
+        if "duration_days" not in order_cols:
+            c.execute("ALTER TABLE orders ADD COLUMN duration_days INTEGER NOT NULL DEFAULT 30")
+        key_cols = {row["name"] for row in c.execute("PRAGMA table_info(product_keys)")}
+        if "duration_days" not in key_cols:
+            c.execute("ALTER TABLE product_keys ADD COLUMN duration_days INTEGER NOT NULL DEFAULT 30")
         c.execute("INSERT OR IGNORE INTO admins(user_id) VALUES(?)", (ADMIN_ID,))
 
 
@@ -157,9 +176,11 @@ async def subscription_gate(target: Message | CallbackQuery) -> bool:
 
 class AddProduct(StatesGroup):
     kind = State()
+    platform = State()
     category = State()
     title = State()
     description = State()
+    price_days = State()
     price = State()
     file = State()
 
@@ -183,6 +204,7 @@ class PaymentMethod(StatesGroup):
 
 class ProductKeys(StatesGroup):
     product = State()
+    duration = State()
     keys = State()
 
 
@@ -248,7 +270,34 @@ async def free_ios(message: Message):
 
 @dp.message(F.text == "BUY CHEAT")
 async def paid(message: Message):
-    await show_products(message, "paid")
+    remember_user(message.from_user)
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="🤖 ANDROID", callback_data="paidplatform:user:android")],
+        [InlineKeyboardButton(text="🍎 IOS", callback_data="paidplatform:user:ios")]
+    ])
+    await message.answer("Выбери платформу:", reply_markup=kb)
+
+
+@dp.callback_query(F.data.startswith("paidplatform:user:"))
+async def paid_platform_user(call: CallbackQuery):
+    platform = call.data.rsplit(":", 1)[1]
+    remember_user(call.from_user)
+    with db() as c:
+        rows = c.execute(
+            "SELECT id,title,description FROM products WHERE kind='paid' AND platform=? AND active=1 ORDER BY id DESC",
+            (platform,)
+        ).fetchall()
+    if not rows:
+        await call.message.answer(f"Платных читов для {platform.upper()} пока нет.")
+    for p in rows:
+        kb = InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text="🛒 Выбрать период", callback_data=f"product:{p['id']}")
+        ]])
+        await call.message.answer(
+            f"<b>{p['title']}</b>\n{(p['description'] or '').strip()}",
+            reply_markup=kb
+        )
+    await call.answer()
 
 
 @dp.callback_query(F.data == "check_sub")
@@ -272,31 +321,70 @@ async def product_click(call: CallbackQuery, state: FSMContext):
     if p["kind"] in ("android", "ios"):
         await bot.send_document(call.from_user.id, p["file_id"], caption=f"🎁 {p['title']}")
         return await call.answer("Файл отправлен.")
+    if p["kind"] in ("android", "ios"):
+        await bot.send_document(call.from_user.id, p["file_id"], caption=f"🎁 {p['title']}")
+        return await call.answer("Файл отправлен.")
+    with db() as c:
+        price_rows = c.execute(
+            "SELECT duration_days,price FROM duration_prices WHERE product_id=? ORDER BY duration_days",
+            (product_id,)
+        ).fetchall()
+        if not price_rows:
+            price_rows = [dict(duration_days=d, price=p["price"]) for d in (1, 7, 14, 30, 60)]
+    b = InlineKeyboardBuilder()
+    for row in price_rows:
+        days = row["duration_days"]
+        available = c.execute(
+            "SELECT COUNT(*) FROM product_keys WHERE product_id=? AND duration_days=? AND used_order_id IS NULL",
+            (product_id, days)
+        ).fetchone()[0]
+        if available:
+            b.button(text=f"{days} дн. — {row['price']:.2f}", callback_data=f"period:{product_id}:{days}")
+    b.adjust(1)
+    if not b.buttons:
+        return await call.answer("Для этого чита пока нет ключей. Сообщи администратору.", show_alert=True)
+    await call.message.answer(f"<b>{p['title']}</b>\nВыбери срок действия ключа:", reply_markup=b.as_markup())
+    await call.answer()
+
+
+@dp.callback_query(F.data.startswith("period:"))
+async def choose_period(call: CallbackQuery, state: FSMContext):
+    _, product_id_s, days_s = call.data.split(":")
+    product_id, days = int(product_id_s), int(days_s)
+    if days not in (1, 7, 14, 30, 60):
+        return await call.answer("Неверный период.", show_alert=True)
+    with db() as c:
+        p = c.execute("SELECT * FROM products WHERE id=? AND kind='paid' AND active=1", (product_id,)).fetchone()
+        price_row = c.execute(
+            "SELECT price FROM duration_prices WHERE product_id=? AND duration_days=?",
+            (product_id, days)
+        ).fetchone()
+        if not price_row:
+            price = p["price"] if p else 0
+        else:
+            price = price_row["price"]
+        available = c.execute(
+            "SELECT COUNT(*) FROM product_keys WHERE product_id=? AND duration_days=? AND used_order_id IS NULL",
+            (product_id, days)
+        ).fetchone()[0]
+        methods = c.execute("SELECT title,details FROM payment_methods WHERE active=1 ORDER BY id").fetchall()
+    if not p:
+        return await call.answer("Товар не найден.", show_alert=True)
+    if available < 1:
+        return await call.answer(f"Ключей на {days} дней нет в наличии.", show_alert=True)
     with db() as c:
         cur = c.execute(
-            "INSERT INTO orders(user_id,product_id,amount,status,created_at) VALUES(?,?,?,'awaiting_receipt',?)",
-            (call.from_user.id, product_id, p["price"], datetime.now(timezone.utc).isoformat())
+            "INSERT INTO orders(user_id,product_id,amount,status,duration_days,created_at) VALUES(?,?,?,'awaiting_receipt',?,?)",
+            (call.from_user.id, product_id, price, days, datetime.now(timezone.utc).isoformat())
         )
         order_id = cur.lastrowid
-    with db() as c:
-        methods = c.execute("SELECT title,details FROM payment_methods WHERE active=1 ORDER BY id").fetchall()
-        available_keys = c.execute(
-            "SELECT COUNT(*) FROM product_keys WHERE product_id=? AND used_order_id IS NULL",
-            (product_id,)
-        ).fetchone()[0]
-    if available_keys < 1:
-        with db() as c:
-            c.execute("UPDATE orders SET status='no_keys' WHERE id=?", (order_id,))
-        await call.answer("Ключи этого товара закончились. Сообщи администратору.", show_alert=True)
-        return
     payment_text = "\n\n".join(
         f"<b>{m['title']}</b>\n{m['details']}" for m in methods
     ) or "Реквизиты пока не добавлены. Напиши в поддержку."
     await call.message.answer(
-        f"Заказ №{order_id}\nТовар: <b>{p['title']}</b>\nК оплате: <b>{p['price']:.2f}</b>\n\n"
-        f"<b>Реквизиты для оплаты:</b>\n{payment_text}\n\n"
-        "После оплаты отправь сюда скриншот или PDF-чек. Администратор проверит его и подтвердит заказ. "
-        "После подтверждения бот отправит файл и один ключ активации."
+        f"Заказ №{order_id}\nТовар: <b>{p['title']}</b>\nПериод: <b>{days} дней</b>\n"
+        f"К оплате: <b>{price:.2f}</b>\n\n<b>Реквизиты для оплаты:</b>\n{payment_text}\n\n"
+        "После оплаты отправь сюда скриншот или PDF-чек. После ручной проверки бот выдаст файл и ключ."
     )
     await state.set_state(Receipt.upload)
     await state.update_data(order_id=order_id)
@@ -322,7 +410,7 @@ async def receive_receipt(message: Message, state: FSMContext):
             InlineKeyboardButton(text="✅ Подтвердить", callback_data=f"order:approve:{order_id}"),
             InlineKeyboardButton(text="❌ Отклонить", callback_data=f"order:reject:{order_id}")
         ]])
-        caption = f"Чек по заказу #{order_id}\nПользователь: {message.from_user.id}\n{order['title']} — {order['amount']:.2f}"
+        caption = f"Чек по заказу #{order_id}\nПользователь: {message.from_user.id}\n{order['title']} · {order['duration_days']} дн. — {order['amount']:.2f}"
         if message.photo:
             await bot.send_photo(ADMIN_ID, file_id, caption=caption, reply_markup=kb)
         else:
@@ -345,8 +433,8 @@ async def order_action(call: CallbackQuery):
             return await call.answer("Заказ уже обработан или не найден.", show_alert=True)
         if action == "approve":
             key_row = c.execute(
-                "SELECT id,key_text FROM product_keys WHERE product_id=? AND used_order_id IS NULL ORDER BY id LIMIT 1",
-                (order["pid"],)
+                "SELECT id,key_text FROM product_keys WHERE product_id=? AND duration_days=? AND used_order_id IS NULL ORDER BY id LIMIT 1",
+                (order["pid"], order["duration_days"])
             ).fetchone()
             if not key_row:
                 return await call.answer("Ключи закончились. Добавь ключи в админке, затем повтори.", show_alert=True)
@@ -357,7 +445,7 @@ async def order_action(call: CallbackQuery):
             c.execute("UPDATE orders SET status='rejected' WHERE id=?", (order_id,))
     if action == "approve":
         await bot.send_document(order["user_id"], order["file_id"], caption=f"✅ Оплата подтверждена. {order['title']}")
-        await bot.send_message(order["user_id"], f"🔑 <b>Твой ключ активации:</b>\n<code>{html_escape(key_row['key_text'])}</code>")
+        await bot.send_message(order["user_id"], f"🔑 <b>Твой ключ активации ({order['duration_days']} дней):</b>\n<code>{html_escape(key_row['key_text'])}</code>")
         await call.message.edit_caption((call.message.caption or "") + "\n\n✅ Подтверждено · файл и ключ выданы")
     else:
         await bot.send_message(order["user_id"], f"Оплата по заказу #{order_id} не подтверждена. Обратись в поддержку.")
@@ -383,8 +471,27 @@ async def add_start(call: CallbackQuery, state: FSMContext):
 async def add_kind(call: CallbackQuery, state: FSMContext):
     kind = call.data.split(":")[1]
     await state.update_data(kind=kind)
-    await call.message.answer("Укажи категорию товара (например: Android / iOS / Premium):")
-    await state.set_state(AddProduct.category)
+    if kind == "paid":
+        kb = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text="🤖 ANDROID", callback_data="paidplatform:admin:android")],
+            [InlineKeyboardButton(text="🍎 IOS", callback_data="paidplatform:admin:ios")]
+        ])
+        await call.message.answer("Для какой платформы добавляем платный чит?", reply_markup=kb)
+        await state.set_state(AddProduct.platform)
+    else:
+        await call.message.answer("Укажи категорию товара (например: Android / iOS / Premium):")
+        await state.set_state(AddProduct.category)
+    await call.answer()
+
+
+@dp.callback_query(AddProduct.platform, F.data.startswith("paidplatform:admin:"))
+async def add_paid_platform(call: CallbackQuery, state: FSMContext):
+    platform = call.data.rsplit(":", 1)[1]
+    if platform not in ("android", "ios"):
+        return await call.answer("Неверная платформа.", show_alert=True)
+    await state.update_data(platform=platform, category=platform.upper(), duration_prices={})
+    await call.message.answer("Название платного чита:")
+    await state.set_state(AddProduct.title)
     await call.answer()
 
 
@@ -407,7 +514,8 @@ async def add_description(message: Message, state: FSMContext):
     await state.update_data(description="" if message.text.strip() == "-" else message.text.strip()[:1000])
     data = await state.get_data()
     if data["kind"] == "paid":
-        await message.answer("Укажи цену числом, например 199 или 4.99:")
+        await state.update_data(price_days_index=0)
+        await message.answer("Укажи цену для ключа на 1 день:")
         await state.set_state(AddProduct.price)
     else:
         await state.update_data(price=0)
@@ -423,8 +531,18 @@ async def add_price(message: Message, state: FSMContext):
             raise InvalidOperation
     except (InvalidOperation, AttributeError):
         return await message.answer("Некорректная цена. Введи положительное число.")
-    await state.update_data(price=float(price))
-    await message.answer("Теперь отправь файл товара как документ (APK, ZIP и т.д.):")
+    data = await state.get_data()
+    periods = (1, 7, 14, 30, 60)
+    index = data.get("price_days_index", 0)
+    prices = data.get("duration_prices", {})
+    prices[str(periods[index])] = float(price)
+    index += 1
+    if index < len(periods):
+        await state.update_data(duration_prices=prices, price_days_index=index)
+        await message.answer(f"Цена для ключа на {periods[index]} дней:")
+        return
+    await state.update_data(duration_prices=prices, price=float(prices["30"]))
+    await message.answer("Теперь отправь файл чита как документ (APK, ZIP и т.д.):")
     await state.set_state(AddProduct.file)
 
 
@@ -433,11 +551,18 @@ async def add_file(message: Message, state: FSMContext):
     data = await state.get_data()
     doc = message.document
     with db() as c:
-        c.execute(
-            "INSERT INTO products(kind,category,title,description,price,file_id,file_name,created_at) VALUES(?,?,?,?,?,?,?,?)",
+        cur = c.execute(
+            "INSERT INTO products(kind,category,title,description,price,file_id,file_name,platform,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
             (data["kind"], data["category"], data["title"], data["description"], data["price"],
-             doc.file_id, doc.file_name, datetime.now(timezone.utc).isoformat())
+             doc.file_id, doc.file_name, data.get("platform", ""), datetime.now(timezone.utc).isoformat())
         )
+        product_id = cur.lastrowid
+        if data["kind"] == "paid":
+            for days, price in data["duration_prices"].items():
+                c.execute(
+                    "INSERT INTO duration_prices(product_id,duration_days,price) VALUES(?,?,?)",
+                    (product_id, int(days), price)
+                )
     await state.clear()
     await message.answer(f"✅ Товар «{data['title']}» добавлен.", reply_markup=main_keyboard())
 
@@ -696,14 +821,30 @@ async def keys_product(call: CallbackQuery, state: FSMContext):
     product_id = int(call.data.rsplit(":", 1)[1])
     with db() as c:
         p = c.execute("SELECT title FROM products WHERE id=? AND kind='paid' AND active=1", (product_id,)).fetchone()
-        count = c.execute("SELECT COUNT(*) FROM product_keys WHERE product_id=? AND used_order_id IS NULL", (product_id,)).fetchone()[0]
     if not p:
         return await call.answer("Товар не найден.", show_alert=True)
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=f"{days} дней", callback_data=f"keys:duration:{days}")]
+        for days in (1, 7, 14, 30, 60)
+    ])
     await state.update_data(keys_product_id=product_id)
+    await state.set_state(ProductKeys.duration)
+    await call.message.answer(f"Товар: <b>{p['title']}</b>\nВыбери срок ключей, которые добавляешь:", reply_markup=kb)
+    await call.answer()
+
+
+@dp.callback_query(ProductKeys.duration, F.data.startswith("keys:duration:"))
+async def keys_duration(call: CallbackQuery, state: FSMContext):
+    if not is_admin(call.from_user.id):
+        return await call.answer("Нет доступа.", show_alert=True)
+    days = int(call.data.rsplit(":", 1)[1])
+    if days not in (1, 7, 14, 30, 60):
+        return await call.answer("Неверный срок.", show_alert=True)
+    await state.update_data(keys_duration_days=days)
     await state.set_state(ProductKeys.keys)
     await call.message.answer(
-        f"Товар: <b>{p['title']}</b>\nСвободных ключей сейчас: <b>{count}</b>\n\n"
-        "Отправь ключи одним сообщением — каждый ключ с новой строки. Дубликаты будут пропущены."
+        f"Отправь ключи на <b>{days} дней</b> одним сообщением — каждый ключ с новой строки. "
+        "Дубликаты будут пропущены."
     )
     await call.answer()
 
@@ -721,17 +862,17 @@ async def keys_add(message: Message, state: FSMContext):
     with db() as c:
         for value in values:
             try:
-                c.execute("INSERT INTO product_keys(product_id,key_text,created_at) VALUES(?,?,?)",
-                          (data["keys_product_id"], value[:500], datetime.now(timezone.utc).isoformat()))
+                c.execute("INSERT INTO product_keys(product_id,duration_days,key_text,created_at) VALUES(?,?,?,?)",
+                          (data["keys_product_id"], data["keys_duration_days"], value[:500], datetime.now(timezone.utc).isoformat()))
                 added += 1
             except sqlite3.IntegrityError:
                 pass
         remaining = c.execute(
-            "SELECT COUNT(*) FROM product_keys WHERE product_id=? AND used_order_id IS NULL",
-            (data["keys_product_id"],)
+            "SELECT COUNT(*) FROM product_keys WHERE product_id=? AND duration_days=? AND used_order_id IS NULL",
+            (data["keys_product_id"], data["keys_duration_days"])
         ).fetchone()[0]
     await state.clear()
-    await message.answer(f"✅ Добавлено ключей: {added}. Свободно сейчас: {remaining}.")
+    await message.answer(f"✅ Добавлено ключей на {data['keys_duration_days']} дней: {added}. Свободно на этот срок: {remaining}.")
 
 
 async def main():
